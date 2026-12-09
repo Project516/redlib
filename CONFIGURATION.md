@@ -62,13 +62,16 @@ Assign a default value for each instance-specific setting by passing environment
 | `ENABLE_REDGIFS`          | `["on", "off"]` | `on`                                   | Proxies RedGifs videos and plays them inline. Set to `off` to leave RedGifs as plain links.               |
 | `ENABLE_GIPHY`            | `["on", "off"]` | `on`                                   | Proxies GIPHY GIFs in comments and plays them inline. Set to `off` to leave them as plain links.          |
 | `FULL_URL`                | String          | (empty)                                | Allows for proper URLs (RSS feeds; also the default base of shared links)                                 |
-| `SOURCE_URL`              | String          | `https://github.com/Project516/redlib`   | Link to the source code for this instance. The update check on error pages compares against this GitHub repository's default branch. |
+| `SOURCE_URL`              | String          | `https://github.com/Project516/redlib` | Link to the source code for this instance. The update check on error messages compares against this GitHub repository's default branch, and error messages link to its `ERRORS.md`. |
 | `ENABLE_SCRAPE_FALLBACK`  | `["on", "off"]` | `on`                                   | Allows the `scraped` backend: comments and combined feeds scraped from Reddit's HTML. See [Scrape fallback](#scrape-fallback). |
 | `ENABLE_GQL`              | `["on", "off"]` | `on`                                   | Allows the `gql` backend: Reddit's GraphQL API. `off` never contacts it. |
 | `ENDPOINTS`, `ENDPOINTS_<KIND>` | List      | per kind                               | Which backends load Reddit data, in which order. See [Backend order](#backend-order). |
 | `SCRAPE_COMMENT_PREFETCH` | Integer         | `0`                                    | Extra requests a scraped post page makes to load more comments up front. See [Scrape fallback](#scrape-fallback). |
 | `REDDIT_COOKIE`           | String          | (empty)                                | Logged-in `reddit_session` cookies, `|`-separated, for the `cookied-json` backend. Use throwaway accounts. See [Reddit session](#reddit-session). |
 | `REDDIT_COOKIE_FILE`      | String          | (empty)                                | File with more sessions, one per line, reread while running. See [Reddit session](#reddit-session). |
+| `REDDIT_COOKIE_SET_OVER_18` | `["on", "off"]` | `on`                                 | Switches each session's Reddit account to 18+ the first time it is used. See [Reddit session](#reddit-session). |
+| `REDDIT_COOKIE_OPT_IN_GATED` | `["on", "off"]` | `on`                                | Opts a session's Reddit account in to a gated subreddit when a visitor opens it. See [Reddit session](#reddit-session). |
+| `REDDIT_COOKIE_OPT_IN_QUARANTINED` | `["on", "off"]` | `on`                          | Opts a session's Reddit account in to a quarantined subreddit when a visitor opens it. See [Reddit session](#reddit-session). |
 | `STALE_CACHE_MB`          | Integer         | `32`                                   | RAM for the last good copy of each page, served while Reddit refuses or fails. `0` turns it off. See [Stale cache](#stale-cache). |
 | `STALE_CACHE_MAX_AGE`     | Integer         | `360`                                  | Minutes a copy stays usable for the stale cache. |
 | `LISTEN_PORT`             | Integer         | `8080`                                 | Port to listen on. `-p` and the `PORT` environment variable take precedence. |
@@ -102,7 +105,15 @@ reddit_session=...
 
 With Docker, mount the file read-only, e.g. `-v ./sessions.txt:/sessions.txt:ro` with `REDLIB_REDDIT_COOKIE_FILE=/sessions.txt`. Mount its directory instead if your editor replaces the file when saving: a single-file mount keeps showing the old one.
 
+Reddit only returns NSFW listings (r/gonewild comes back empty otherwise) to accounts marked 18+, so the first time Redlib uses a session it checks the account's preferences and, if needed, turns on "I am over eighteen" and NSFW search results. This changes a setting on the Reddit account; it costs at most two requests per session each time Redlib starts, counted against that account. Set `REDLIB_REDDIT_COOKIE_SET_OVER_18=off` to leave accounts as they are.
+
+With a session, gated subreddits like r/drugs load without a warning. When Reddit tells a session the subreddit is gated, Redlib opts that session's account in to it, as the app's "Continue" button does. This is saved on the Reddit account, once per subreddit and account. Set `REDLIB_REDDIT_COOKIE_OPT_IN_GATED=off` to leave accounts as they are.
+
+Quarantined subreddits load the same way: when Reddit tells a session the subreddit is quarantined, Redlib opts that session's account in to it, once per subreddit and account. Set `REDLIB_REDDIT_COOKIE_OPT_IN_QUARANTINED=off` to leave accounts as they are.
+
 **Use a throwaway account**, never your main one: the instance's traffic runs through it and Reddit may ban it. Keep the value secret. Pressing "Log out" on reddit.com ends the session.
+
+The error messages a session may fix are explained in [ERRORS.md](ERRORS.md).
 
 ### Stale cache
 

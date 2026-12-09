@@ -7,11 +7,13 @@
 
 use super::{json as reddit_json, Backend, Failure, Fetch, Kind};
 use crate::client::{CLIENT, OAUTH_CLIENT};
+use crate::errors::Problem;
 use crate::oauth::force_refresh_token;
-use crate::utils::{enable_gql, format_url, is_safe_link, param};
+use crate::utils::{enable_gql, format_url, is_safe_link, opt_in_gated, opt_in_quarantined, param};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cached::proc_macro::cached;
 use chrono::DateTime;
-use log::{debug, warn};
+use log::{debug, info, warn};
 use regex::{Captures, Regex};
 use serde_json::{json as json_value, Value};
 use std::collections::HashMap;
@@ -50,7 +52,7 @@ impl Backend for Gql {
 				// Quarantined subreddits stay unavailable here even after opting
 				// in, so let the next backend try.
 				Some(Err(reason)) if quarantine && (reason == "quarantined" || reason == "gated") => Err(Failure::Unsupported),
-				Some(Err(reason)) if UNAVAILABLE_REASONS.contains(&reason.as_str()) => Err(Failure::Final(reason)),
+				Some(Err(reason)) if UNAVAILABLE_REASONS.contains(&reason.as_str()) || reason == Problem::SessionRequired.code() => Err(Failure::Final(reason)),
 				Some(result) => result.map_err(Failure::Invalid),
 			}
 		})
@@ -65,7 +67,7 @@ pub async fn json(path: &str, quarantine: bool) -> Option<Result<Value, String>>
 	}
 	let segments: Vec<&str> = route.trim_end_matches(".json").split('/').filter(|s| !s.is_empty()).collect();
 	Some(match segments.as_slice() {
-		["by_id", ids] => posts_by_ids(ids.split(',').collect()).await,
+		["by_id", ids] => posts_by_ids(ids.split(',').collect(), None).await,
 		["r", sub, "about"] => about(sub, quarantine).await,
 		["r", sub, "wiki", page @ ..] => wiki(sub, &page.join("/")).await,
 		["search"] => search(path, None, search_pane(path)).await,
@@ -82,7 +84,7 @@ pub async fn json(path: &str, quarantine: bool) -> Option<Result<Value, String>>
 			let mut variables = feed_variables(path, sort(rest)?);
 			variables["subredditName"] = (*sub).into();
 			variables["includeSubredditInPosts"] = true.into();
-			feed("SubredditFeedElements", SUBREDDIT_FEED_HASH, variables, "/postFeed/elements").await
+			subreddit_feed(&variables).await
 		}
 		_ => return None,
 	})
@@ -93,9 +95,30 @@ pub async fn json(path: &str, quarantine: bool) -> Option<Result<Value, String>>
 /// parameters and single comment threads.
 async fn thread(path: &str, quarantine: bool) -> Result<Value, String> {
 	let (id, comment_id) = parse_path(path).ok_or_else(|| format!("Couldn't parse post path | {path}"))?;
+	let variables = comments_variables(&id, comment_id, path);
 
-	let (post, comments) = futures_lite::future::zip(reddit_json(format!("/by_id/t3_{id}.json?raw_json=1"), quarantine), comments(&id, comment_id, path)).await;
-	let (comments, info) = comments?;
+	let (mut post, mut response) = futures_lite::future::zip(
+		reddit_json(format!("/by_id/t3_{id}.json?raw_json=1"), quarantine),
+		query("PostComments", POST_COMMENTS_HASH, &variables),
+	)
+	.await;
+	if response.as_ref().is_ok_and(|response| response["data"]["postInfoById"].is_null()) {
+		if let Some((label, token)) = super::cookied_json::next_token().await {
+			response = query_as("PostComments", POST_COMMENTS_HASH, &variables, Some(&token)).await;
+			if response.as_ref().is_ok_and(|response| response["data"]["postInfoById"].is_null()) {
+				if let Some(sub) = super::subreddit_of(path) {
+					if opt_in_if_quarantined(sub, &label, &token).await {
+						response = query_as("PostComments", POST_COMMENTS_HASH, &variables, Some(&token)).await;
+					}
+				}
+			}
+			// `/by_id` asks as a session itself, unless another backend answered it
+			if !post.as_ref().is_ok_and(|post| post["data"]["children"].as_array().is_some_and(|posts| !posts.is_empty())) {
+				post = posts_by_ids(vec![&format!("t3_{id}")], Some(&token)).await;
+			}
+		}
+	}
+	let (comments, info) = comments(response?, &id)?;
 	let mut post = post?;
 	// PostsByIds drops posts their author deleted; PostComments still has the title
 	if post["data"]["children"].as_array().is_some_and(Vec::is_empty) {
@@ -151,8 +174,8 @@ fn url_attr(value: Option<&str>) -> String {
 	htmlescape::encode_minimal(&format_url(value))
 }
 
-/// The comments of a post, and the post as PostComments sees it (without its comments).
-async fn comments(id: &str, comment_id: Option<String>, path: &str) -> Result<(Vec<Value>, Value), String> {
+/// The variables of the PostComments query for `path`.
+fn comments_variables(id: &str, comment_id: Option<String>, path: &str) -> Value {
 	let sort = param(path, "sort").filter(|s| !s.is_empty()).unwrap_or_else(|| "confidence".to_string());
 	let mut variables = json_value!({
 		"id": format!("t3_{id}"),
@@ -168,8 +191,11 @@ async fn comments(id: &str, comment_id: Option<String>, path: &str) -> Result<(V
 	if let Some(cursor) = param(path, "more_cursor").filter(|_| param(path, "more_query").as_deref() == Some(MORE_QUERY)) {
 		variables["after"] = cursor.into();
 	}
+	variables
+}
 
-	let mut response = query("PostComments", POST_COMMENTS_HASH, &variables).await?;
+/// The comments of a PostComments `response`, and the post as PostComments sees it (without its comments).
+fn comments(mut response: Value, id: &str) -> Result<(Vec<Value>, Value), String> {
 	let comments = comment_tree(&response, id)?;
 	let mut info = response["data"]["postInfoById"].take();
 	if let Some(info) = info.as_object_mut() {
@@ -209,6 +235,11 @@ const GQL_LOW_RATE_LIMIT: f32 = 60.0;
 /// Runs a persisted query. Fields that time out upstream come back null with an
 /// error next to the data; one retry usually fills them in.
 async fn query(operation: &str, hash: &str, variables: &Value) -> Result<Value, String> {
+	query_as(operation, hash, variables, None).await
+}
+
+/// `query` as the account of the session `token`, or logged out without one.
+async fn query_as(operation: &str, hash: &str, variables: &Value, token: Option<&str>) -> Result<Value, String> {
 	let body = json_value!({
 		"operationName": operation,
 		"variables": variables,
@@ -225,7 +256,7 @@ async fn query(operation: &str, hash: &str, variables: &Value) -> Result<Value, 
 			.header("X-APOLLO-OPERATION-NAME", operation)
 			.header("X-APOLLO-OPERATION-ID", hash)
 			.header("Accept", "multipart/mixed;deferSpec=20220824, application/graphql-response+json, application/json");
-		for (key, value) in &OAUTH_CLIENT.load_full().headers_map {
+		for (key, value) in crate::client::oauth_headers(OAUTH_CLIENT.load_full().headers_map.clone(), token) {
 			// `json()` sets its own; a duplicate Content-Type fails every query
 			if !key.eq_ignore_ascii_case("content-type") {
 				builder = builder.header(key, value);
@@ -234,7 +265,8 @@ async fn query(operation: &str, hash: &str, variables: &Value) -> Result<Value, 
 		let res = builder.json(&body).send().await.map_err(|e| e.to_string())?;
 		let status = res.status();
 		let remaining = res.headers().get("x-ratelimit-remaining").and_then(|v| v.to_str().ok()?.parse::<f32>().ok());
-		if remaining.is_some_and(|left| left < GQL_LOW_RATE_LIMIT) {
+		// A session's budget is its account's, a new anonymous token doesn't refill it
+		if token.is_none() && remaining.is_some_and(|left| left < GQL_LOW_RATE_LIMIT) {
 			warn!("gql rate limit {remaining:?} is low, refreshing the token");
 			tokio::spawn(force_refresh_token());
 		}
@@ -393,16 +425,57 @@ fn after(connection: &Value) -> Option<String> {
 }
 
 async fn feed(operation: &str, hash: &str, variables: Value, connection: &str) -> Result<Value, String> {
-	let response = query(operation, hash, &variables).await?;
+	feed_listing(&query(operation, hash, &variables).await?, operation, connection)
+}
+
+fn feed_listing(response: &Value, operation: &str, connection: &str) -> Result<Value, String> {
 	let connection = response["data"].pointer(connection).ok_or_else(|| format!("{operation} returned no posts"))?;
 	Ok(post_listing(connection))
 }
 
-async fn posts_by_ids(ids: Vec<&str>) -> Result<Value, String> {
+async fn subreddit_feed(variables: &Value) -> Result<Value, String> {
+	let mut response = query("SubredditFeedElements", SUBREDDIT_FEED_HASH, variables).await?;
+	if hidden(&response["data"]["postFeed"]) {
+		if let Some((label, token)) = super::cookied_json::next_token().await {
+			response = query_as("SubredditFeedElements", SUBREDDIT_FEED_HASH, variables, Some(&token)).await?;
+			let sub = variables["subredditName"].as_str().unwrap_or_default();
+			if hidden(&response["data"]["postFeed"]) && opt_in_if_quarantined(sub, &label, &token).await {
+				response = query_as("SubredditFeedElements", SUBREDDIT_FEED_HASH, variables, Some(&token)).await?;
+			}
+		}
+	}
+	if hidden(&response["data"]["postFeed"]) {
+		return Err(Problem::SessionRequired.code().into());
+	}
+	feed_listing(&response, "SubredditFeedElements", "/postFeed/elements")
+}
+
+/// Whether Reddit hides a subreddit from logged-out clients that it shows
+/// some accounts: NSFW, gated and quarantined ones, private ones to members,
+/// Premium-only ones to Premium accounts. Feeds give no reason.
+fn hidden(node: &Value) -> bool {
+	node["__typename"] == "UnavailableSubreddit"
+		&& matches!(
+			node["forbiddenReason"].as_str(),
+			None | Some("UNAVAILABLE_UNVERIFIED_AGE" | "GATED" | "QUARANTINED" | "PRIVATE" | "GOLD_ONLY")
+		)
+}
+
+async fn posts_by_ids(ids: Vec<&str>, token: Option<&str>) -> Result<Value, String> {
 	let variables = json_value!({ "ids": ids, "includePostContentPostHint": true, "includePostContentThumbnailEnabled": true });
-	let response = query("PostsByIds", POSTS_BY_IDS_HASH, &variables).await?;
+	let mut response = query_as("PostsByIds", POSTS_BY_IDS_HASH, &variables, token).await?;
+	if token.is_none() && withheld(&response["data"]["postsInfoByIds"]) {
+		if let Some((_, token)) = super::cookied_json::next_token().await {
+			response = query_as("PostsByIds", POSTS_BY_IDS_HASH, &variables, Some(&token)).await?;
+		}
+	}
 	let posts = response["data"]["postsInfoByIds"].as_array().ok_or("PostsByIds returned no posts")?;
 	Ok(listing(posts.iter().filter_map(post).collect()))
+}
+
+/// Whether PostsByIds left posts out: logged out, Reddit sends `null` for those of NSFW and gated subreddits.
+fn withheld(posts: &Value) -> bool {
+	posts.as_array().is_some_and(|posts| posts.iter().any(Value::is_null))
 }
 
 /// Some feeds, like popular, only send `displayName`.
@@ -514,20 +587,117 @@ fn post(node: &Value) -> Option<Value> {
 
 pub(crate) const SUBREDDIT_INFO_HASH: &str = "6b9c1679e69097e1c6df364adc11183afe6e2b6545dd1c0c1cc8f7490448c3e5";
 
-/// Why Reddit won't show a subreddit, as the JSON API's `reason` names it.
-const UNAVAILABLE_REASONS: [&str; 4] = ["private", "banned", "quarantined", "gated"];
+/// Why Reddit won't show a subreddit or user, as the JSON API's `reason` names it.
+const UNAVAILABLE_REASONS: [&str; 8] = ["private", "banned", "quarantined", "gated", "gold_only", "not_found", "suspended", "user_not_found"];
+
+fn about_variables(name: &str, filter_gated: bool) -> Value {
+	json_value!({ "subredditName": name, "filterGated": filter_gated, "includeDevvitData": false, "includeRecapFields": false, "includeWelcomePage": false })
+}
 
 async fn about(name: &str, quarantine: bool) -> Result<Value, String> {
-	let variables = json_value!({ "subredditName": name, "filterGated": !quarantine, "includeDevvitData": false, "includeRecapFields": false, "includeWelcomePage": false });
+	let mut variables = about_variables(name, !quarantine);
 	let response = query("SubredditInfoByName", SUBREDDIT_INFO_HASH, &variables).await?;
+	let node = &response["data"]["subredditInfoByName"];
+	if !hidden(node) {
+		return about_json(node, name);
+	}
+	let Some((label, token)) = super::cookied_json::next_token().await else {
+		return about_json(node, name);
+	};
+	variables["filterGated"] = opt_in_gated().into();
+	let mut response = query_as("SubredditInfoByName", SUBREDDIT_INFO_HASH, &variables, Some(&token)).await?;
+	if opt_in_gated() && about_json(&response["data"]["subredditInfoByName"], name).is_err_and(|reason| reason == "gated") {
+		opt_in(name, &label, &token).await;
+		variables["filterGated"] = false.into();
+		response = query_as("SubredditInfoByName", SUBREDDIT_INFO_HASH, &variables, Some(&token)).await?;
+	} else if let Some(id) = quarantined_id(&response["data"]["subredditInfoByName"]).filter(|_| opt_in_quarantined()) {
+		if opt_in_quarantine(id, name, &label, &token).await {
+			response = query_as("SubredditInfoByName", SUBREDDIT_INFO_HASH, &variables, Some(&token)).await?;
+		}
+	}
 	about_json(&response["data"]["subredditInfoByName"], name)
 }
 
+const OPT_IN_GATED_HASH: &str = "2f5d960d89de68ea1ce9fcac9cbacfd1161c78e990c8bf79668cf03555bd5678";
+const OPT_IN_QUARANTINED_HASH: &str = "48f2a98b4df9e6ebb67451c25b35be3f6bd597391a1e13984e0c68680dbdf84a";
+
+/// Opts the account of session `label` in to the gated subreddit `sub`, like
+/// the app's "Continue" does. Reddit keeps it on the account.
+pub(super) async fn opt_in(sub: &str, label: &str, token: &str) -> bool {
+	let input = json_value!({ "subredditName": sub });
+	let result = mutation("UpdateOptInToGatedSubreddit", OPT_IN_GATED_HASH, input, "optInToGatedSubreddit", token).await;
+	opted_in(result, &format!("session {label}'s account in to the gated r/{sub}"))
+}
+
+/// `opt_in` for the quarantined subreddit `sub` with the ID `id`.
+async fn opt_in_quarantine(id: String, sub: &str, label: &str, token: &str) -> bool {
+	// Reddit names the state the wrong way round: `OPTED_OUT` opts in
+	let input = json_value!({ "subredditId": id, "optInState": "OPTED_OUT" });
+	let result = mutation(
+		"UpdateOptInToQuarantinedSubreddit",
+		OPT_IN_QUARANTINED_HASH,
+		input,
+		"updateSubredditQuarantineOptInState",
+		token,
+	)
+	.await;
+	opted_in(result, &format!("session {label}'s account in to the quarantined r/{sub}"))
+}
+
+/// Opts the session in to `sub` if Reddit tells it the subreddit is
+/// quarantined. Feeds and posts give no reason, so this asks.
+async fn opt_in_if_quarantined(sub: &str, label: &str, token: &str) -> bool {
+	if !opt_in_quarantined() {
+		return false;
+	}
+	let Ok(response) = query_as("SubredditInfoByName", SUBREDDIT_INFO_HASH, &about_variables(sub, false), Some(token)).await else {
+		return false;
+	};
+	match quarantined_id(&response["data"]["subredditInfoByName"]) {
+		Some(id) => opt_in_quarantine(id, sub, label, token).await,
+		None => false,
+	}
+}
+
+/// The ID of a subreddit Reddit says is quarantined.
+fn quarantined_id(node: &Value) -> Option<String> {
+	let quarantined = node["__typename"] == "UnavailableSubreddit" && node["forbiddenReason"] == "QUARANTINED";
+	node["id"].as_str().filter(|_| quarantined).map(str::to_string)
+}
+
+/// The answer to a mutation: its `{ok, errors}` object under `field`.
+async fn mutation(operation: &str, hash: &str, input: Value, field: &str, token: &str) -> Result<Value, String> {
+	let response = query_as(operation, hash, &json_value!({ "input": input }), Some(token)).await?;
+	Ok(response["data"][field].clone())
+}
+
+fn opted_in(result: Result<Value, String>, what: &str) -> bool {
+	match result {
+		Ok(answer) if answer["ok"] == true => {
+			info!("Opted {what}");
+			true
+		}
+		Ok(answer) => {
+			warn!("Couldn't opt {what}: {}", answer["errors"]);
+			false
+		}
+		Err(e) => {
+			warn!("Couldn't opt {what}: {e}");
+			false
+		}
+	}
+}
+
 /// The `about.json` of a `SubredditInfoByName` node, or why Reddit won't show
-/// the subreddit (`private`, `banned`, `quarantined` or `gated`).
+/// the subreddit (`private`, `banned`, `quarantined`, `gated`, `gold_only` or `not_found`).
 fn about_json(node: &Value, name: &str) -> Result<Value, String> {
+	if node.is_null() {
+		return Err("not_found".into());
+	}
 	if node["__typename"] == "UnavailableSubreddit" {
 		return Err(match node["forbiddenReason"].as_str() {
+			// Logged out, a gated subreddit only differs from an NSFW one by its warning
+			Some("UNAVAILABLE_UNVERIFIED_AGE") if !node["interstitialWarningMessage"].is_null() => "gated".into(),
 			Some(reason) => reason.to_lowercase(),
 			None => format!("r/{name} is unavailable"),
 		});
@@ -708,7 +878,8 @@ fn search_variables(path: &str, text: String, pane: &str) -> Value {
 /// subreddits or users.
 async fn search(path: &str, sub: Option<&str>, pane: &str) -> Result<Value, String> {
 	let mut text = param(path, "q").unwrap_or_default();
-	if let Some(sub) = sub.filter(|_| param(path, "restrict_sr").is_some_and(|r| !r.is_empty())) {
+	let in_sub = sub.filter(|_| param(path, "restrict_sr").is_some_and(|r| !r.is_empty()));
+	if let Some(sub) = in_sub {
 		text = format!("{text} subreddit:{sub}");
 	}
 	// The media tab always searches all media types; a single type is a post search
@@ -718,7 +889,42 @@ async fn search(path: &str, sub: Option<&str>, pane: &str) -> Result<Value, Stri
 		pane
 	};
 	let variables = search_variables(path, text, pane);
-	let response = query("DynamicSearch", DYNAMIC_SEARCH_HASH, &variables).await?;
+	// Logged out, Reddit leaves NSFW results out even with safe search off
+	let session = if param(path, "include_over_18").is_some() {
+		super::cookied_json::next_token().await
+	} else {
+		None
+	};
+	let as_session = match &session {
+		Some((_, token)) => query_as("DynamicSearch", DYNAMIC_SEARCH_HASH, &variables, Some(token))
+			.await
+			.inspect_err(|e| warn!("DynamicSearch failed with a session, searching logged out: {e}"))
+			.ok(),
+		None => None,
+	};
+	let mut response = match as_session {
+		Some(response) => response,
+		None => query("DynamicSearch", DYNAMIC_SEARCH_HASH, &variables).await?,
+	};
+	// A hidden subreddit's search is empty logged out, a quarantined one's until the account opted in
+	let empty = param(path, "after").is_none_or(|after| after.is_empty())
+		&& search_listing(&response).is_some_and(|listing| listing["data"]["children"].as_array().is_some_and(Vec::is_empty));
+	if let Some(sub) = in_sub.filter(|sub| empty && opt_in_quarantined() && !sub.contains('+') && !sub.contains("%2B")) {
+		if hidden_sub(sub.to_string()).await == Ok(true) {
+			let asked = session.is_some();
+			let session = match session {
+				Some(session) => Some(session),
+				None => super::cookied_json::next_token().await,
+			};
+			if let Some((label, token)) = session {
+				if opt_in_if_quarantined(sub, &label, &token).await || !asked {
+					if let Ok(retried) = query_as("DynamicSearch", DYNAMIC_SEARCH_HASH, &variables, Some(&token)).await {
+						response = retried;
+					}
+				}
+			}
+		}
+	}
 	let mut listing = search_listing(&response).ok_or_else(|| format!("DynamicSearch returned no results: {}", response["errors"]))?;
 	if let Some(children) = listing["data"]["children"].as_array_mut() {
 		if param(path, "include_over_18").is_none() {
@@ -729,6 +935,13 @@ async fn search(path: &str, sub: Option<&str>, pane: &str) -> Result<Value, Stri
 		}
 	}
 	Ok(listing)
+}
+
+/// Whether Reddit hides `sub` from logged-out clients, asked logged out.
+#[cached(max_size = 1000, ttl_secs = 600)]
+async fn hidden_sub(sub: String) -> Result<bool, String> {
+	let response = query("SubredditInfoByName", SUBREDDIT_INFO_HASH, &about_variables(&sub, false)).await?;
+	Ok(hidden(&response["data"]["subredditInfoByName"]))
 }
 
 /// The results of a `DynamicSearch` response as a JSON API listing.
@@ -793,7 +1006,17 @@ const COMMENTS_BY_IDS_HASH: &str = "51ab9f2e0eb87b6dac9aac02012ba7046049e516ec55
 
 async fn user_about(name: &str) -> Result<Value, String> {
 	let response = query("UserProfileDetails", PROFILE_HASH, &json_value!({ "username": name })).await?;
-	user(&response["data"]["redditorInfoByName"]).ok_or_else(|| format!("u/{name} not found"))
+	user_json(&response["data"]["redditorInfoByName"], name)
+}
+
+/// A user's `about.json`, or why Reddit won't show the user (`suspended` or `user_not_found`).
+fn user_json(redditor: &Value, name: &str) -> Result<Value, String> {
+	match redditor["__typename"].as_str() {
+		Some("UnavailableRedditor") => Err(Problem::UserSuspended.code().into()),
+		Some("DeletedRedditor") => Err(Problem::UserNotFound.code().into()),
+		_ if redditor.is_null() => Err(Problem::UserNotFound.code().into()),
+		_ => user(redditor).ok_or_else(|| format!("u/{name} not found")),
+	}
 }
 
 /// Converts a GraphQL redditor into a user of the JSON API (`about.json`).
@@ -1580,6 +1803,15 @@ mod tests {
 
 	#[test]
 	fn test_user_fixtures() {
+		for (node, expected) in [
+			(json_value!({ "__typename": "UnavailableRedditor", "id": "t2_r3p3z" }), "suspended"),
+			(json_value!({ "__typename": "DeletedRedditor", "id": "t2_0" }), "user_not_found"),
+			(Value::Null, "user_not_found"),
+		] {
+			assert_eq!(user_json(&node, "x"), Err(expected.to_string()));
+			assert!(UNAVAILABLE_REASONS.contains(&expected) && Problem::of(expected).is_some());
+		}
+		assert!(user_json(&fixture("profile.json")["data"]["redditorInfoByName"], "spez").is_ok());
 		let about = user(&fixture("profile.json")["data"]["redditorInfoByName"]).unwrap();
 		assert_eq!(about["data"]["name"], "spez");
 		assert_eq!(about["data"]["total_karma"], 941258);
@@ -1625,12 +1857,64 @@ mod tests {
 
 	#[test]
 	fn test_unavailable_subreddits() {
-		for (reason, expected) in [("PRIVATE", "private"), ("BANNED", "banned"), ("QUARANTINED", "quarantined"), ("GATED", "gated")] {
+		for (reason, expected) in [
+			("PRIVATE", "private"),
+			("BANNED", "banned"),
+			("QUARANTINED", "quarantined"),
+			("GATED", "gated"),
+			("GOLD_ONLY", "gold_only"),
+		] {
 			let node = json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": reason, "name": "x" });
 			assert_eq!(about_json(&node, "x"), Err(expected.to_string()));
+			assert!(UNAVAILABLE_REASONS.contains(&expected) && Problem::of(expected).is_some());
 		}
+		let hidden =
+			|warning: Value| json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "UNAVAILABLE_UNVERIFIED_AGE", "interstitialWarningMessage": warning });
+		assert_eq!(about_json(&hidden(json_value!({ "markdown": "Content Advisory" })), "x"), Err("gated".to_string()));
+		assert_eq!(about_json(&hidden(Value::Null), "x"), Err("unavailable_unverified_age".to_string()));
+		assert_eq!(about_json(&Value::Null, "x"), Err("not_found".to_string()));
+		assert!(UNAVAILABLE_REASONS.contains(&"not_found") && Problem::of("not_found").is_some());
 		let node = json_value!({ "__typename": "UnavailableSubreddit", "name": "x" });
 		assert_eq!(about_json(&node, "x"), Err("r/x is unavailable".to_string()));
 		assert!(about_json(&fixture("subreddit_info.json")["data"]["subredditInfoByName"], "rust").is_ok());
+	}
+
+	#[test]
+	fn test_withheld_posts() {
+		assert!(withheld(&json_value!([null, { "__typename": "SubredditPost" }])));
+		assert!(!withheld(&json_value!([{ "__typename": "SubredditPost" }])));
+		assert!(!withheld(&json_value!([])));
+		assert!(!withheld(&Value::Null));
+	}
+
+	#[test]
+	fn test_quarantined_id() {
+		let node = json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "QUARANTINED", "id": "t5_2sthp" });
+		assert_eq!(quarantined_id(&node), Some("t5_2sthp".to_string()));
+		assert_eq!(
+			quarantined_id(&json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "QUARANTINED" })),
+			None
+		);
+		assert_eq!(
+			quarantined_id(&json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "GATED", "id": "t5_a" })),
+			None
+		);
+		assert_eq!(quarantined_id(&json_value!({ "__typename": "UnavailableSubreddit", "id": "t5_a" })), None);
+		assert_eq!(quarantined_id(&json_value!({ "__typename": "Subreddit", "id": "t5_a" })), None);
+	}
+
+	#[test]
+	fn test_hidden_subreddit() {
+		assert!(hidden(&json_value!({ "__typename": "UnavailableSubreddit" })));
+		assert!(hidden(
+			&json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "UNAVAILABLE_UNVERIFIED_AGE" })
+		));
+		assert!(hidden(&json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "GATED" })));
+		assert!(hidden(&json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "QUARANTINED" })));
+		assert!(hidden(&json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "PRIVATE" })));
+		assert!(hidden(&json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "GOLD_ONLY" })));
+		assert!(!hidden(&json_value!({ "__typename": "UnavailableSubreddit", "forbiddenReason": "BANNED" })));
+		assert!(!hidden(&json_value!({ "__typename": "Subreddit", "name": "rust" })));
+		assert!(!hidden(&Value::Null));
 	}
 }

@@ -1,12 +1,13 @@
 //! Reddit with the sessions from `REDLIB_REDDIT_COOKIE`, on the web host and the API.
 
-use super::{check_json, scraped, Backend, Failure, Fetch, Kind};
-use crate::client::{now_secs, reddit_get_as, reroll_client, session_cookies, IntoHyperResponse, ALTERNATIVE_REDDIT_URL_BASE, CLIENT};
+use super::{check_json, gql, scraped, Backend, Failure, Fetch, Kind};
+use crate::client::{now_secs, reddit_get_as, reddit_set_over_18, reroll_client, session_cookies, IntoHyperResponse, ALTERNATIVE_REDDIT_URL_BASE, CLIENT};
 use crate::oauth::session_token;
+use crate::utils::{opt_in_gated, set_over_18};
 use bytes::Buf;
-use log::{trace, warn};
+use log::{info, trace, warn};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -77,20 +78,36 @@ async fn fetch(path: &str) -> Result<Value, Failure> {
 			response = web_session_get(path).await;
 		}
 	}
-	let response = response.map_err(no_answer)?;
-	let status = response.status().as_u16();
+	let (response, session) = response.map_err(no_answer)?;
+	let (mut status, mut json) = read(response, path).await?;
+	if status == 403 && json["reason"] == "gated" && opt_in_gated() {
+		// A combined feed (`r/a+b`) names no single subreddit to opt in to
+		let sub = super::subreddit_of(path).filter(|sub| !sub.contains('+') && !sub.contains("%2B"));
+		if let (Some(sub), Ok(token)) = (sub, token(&session.1).await) {
+			if gql::opt_in(sub, &session.0, &token).await {
+				let (response, _) = sessions_get(path, &[session], 0).await.map_err(no_answer)?;
+				(status, json) = read(response, path).await?;
+			}
+		}
+	}
+	if status >= 400 && json["error"].is_null() {
+		Err(reddit_error(status, &json, path))
+	} else {
+		check_json(json, path).await
+	}
+}
 
+async fn read(response: WreqResponse, path: &str) -> Result<(u16, Value), Failure> {
+	let status = response.status().as_u16();
 	let body = response
 		.into_hyper_response()
 		.into_body()
 		.collect_bytes()
 		.await
 		.map_err(|e| Failure::Network(format!("Failed receiving body from Reddit: {e} | {path}")))?;
-	match serde_json::from_reader::<_, Value>(body.reader()) {
-		Ok(json) if status >= 400 && json["error"].is_null() => Err(reddit_error(status, &json, path)),
-		Ok(json) => check_json(json, path).await,
-		Err(_) => Err(unparsable(status)),
-	}
+	serde_json::from_reader::<_, Value>(body.reader())
+		.map(|json| (status, json))
+		.map_err(|_| unparsable(status))
 }
 
 /// A JSON error without the `error` field `check_json` looks for, like `{"reason": "WIKI_DISABLED"}`.
@@ -141,13 +158,29 @@ fn no_answer(refused: bool) -> Failure {
 	}
 }
 
-async fn web_session_get(path: &str) -> Result<WreqResponse, bool> {
+/// The API token of the session whose turn it is, with its label, for asking Reddit's app API as an account.
+pub(super) async fn next_token() -> Option<(String, String)> {
 	let sessions = awake(session_cookies(), now_secs());
-	let start = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-	try_sessions(path, &sessions, start, |host, cookie| async move { session_get(host, path, &cookie).await }).await
+	let (label, cookie) = sessions.get(NEXT_SESSION.fetch_add(1, Ordering::Relaxed) % sessions.len().max(1))?;
+	let token = token(cookie).await.inspect_err(|e| warn!("Couldn't get a token for session {label}: {e}")).ok()?;
+	Some((label.clone(), token))
 }
 
-async fn try_sessions<G, F>(path: &str, sessions: &[(String, String)], start: usize, get: G) -> Result<WreqResponse, bool>
+async fn web_session_get(path: &str) -> Result<(WreqResponse, (String, String)), bool> {
+	sessions_get(path, &awake(session_cookies(), now_secs()), NEXT_SESSION.fetch_add(1, Ordering::Relaxed)).await
+}
+
+async fn sessions_get(path: &str, sessions: &[(String, String)], start: usize) -> Result<(WreqResponse, (String, String)), bool> {
+	try_sessions(path, sessions, start, |host, cookie| async move {
+		if set_over_18() && OVER_18_CHECKED.lock().unwrap_or_else(|e| e.into_inner()).insert(cookie.clone()) {
+			tokio::spawn(switch_to_over_18(cookie.clone()));
+		}
+		session_get(host, path, &cookie).await
+	})
+	.await
+}
+
+async fn try_sessions<G, F>(path: &str, sessions: &[(String, String)], start: usize, get: G) -> Result<(WreqResponse, (String, String)), bool>
 where
 	G: Fn(Host, String) -> F,
 	F: Future<Output = Result<WreqResponse, String>>,
@@ -163,7 +196,7 @@ where
 				Ok(response) if is_answer(response.status().as_u16(), is_json(&response)) => {
 					note_budget(label, cookie, &response);
 					trace!("Retried {path} with session {label} on {host:?}: status {}", response.status());
-					return Ok(response);
+					return Ok((response, (label.clone(), cookie.clone())));
 				}
 				Ok(response) => {
 					note_budget(label, cookie, &response);
@@ -275,6 +308,39 @@ where
 	}
 }
 
+/// Sessions whose account was checked for 18+ in this process.
+static OVER_18_CHECKED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Reddit returns NSFW listings only to accounts marked 18+.
+async fn switch_to_over_18(cookie: String) {
+	let label = session_cookies()
+		.into_iter()
+		.find(|(_, c)| *c == cookie)
+		.map_or_else(|| "?".to_string(), |(label, _)| label);
+	let token = match token(&cookie).await {
+		Ok(token) => token,
+		Err(e) => return warn!("Couldn't read session {label}'s account preferences: {e}"),
+	};
+	let prefs = match reddit_get_as("/api/v1/me/prefs?raw_json=1".into(), token.clone()).await {
+		Ok(res) if res.status().is_success() => res.json::<Value>().await.map_err(|e| e.to_string()),
+		Ok(res) => Err(format!("status {}", res.status())),
+		Err(e) => Err(e),
+	};
+	match prefs {
+		Ok(prefs) if !needs_over_18(&prefs) => {}
+		Ok(_) => match reddit_set_over_18(&token).await {
+			Ok(res) if res.status().is_success() => info!("Switched session {label}'s account to 18+"),
+			Ok(res) => warn!("Couldn't switch session {label}'s account to 18+: status {}", res.status()),
+			Err(e) => warn!("Couldn't switch session {label}'s account to 18+: {e}"),
+		},
+		Err(e) => warn!("Couldn't read session {label}'s account preferences: {e}"),
+	}
+}
+
+fn needs_over_18(prefs: &Value) -> bool {
+	!(prefs["over_18"] == true && prefs["search_include_over_18"] == true)
+}
+
 /// Fetches `path` from Reddit's web host as the logged-in session `cookie`.
 ///
 /// Only the cookie is overridden: the client's browser emulation already sends
@@ -348,6 +414,20 @@ fn drop_token(cookie: &str) {
 mod tests {
 	use super::*;
 	use sealed_test::prelude::*;
+
+	#[test]
+	fn test_needs_over_18() {
+		assert!(!needs_over_18(&serde_json::json!({"over_18": true, "search_include_over_18": true})));
+		assert!(needs_over_18(&serde_json::json!({"over_18": false, "search_include_over_18": true})));
+		assert!(needs_over_18(&serde_json::json!({"over_18": true, "search_include_over_18": false})));
+		assert!(needs_over_18(&serde_json::json!({"over_18": true})));
+		assert!(needs_over_18(&serde_json::json!({})));
+	}
+
+	#[test]
+	fn test_set_over_18_defaults_on() {
+		assert!(set_over_18());
+	}
 
 	#[test]
 	fn test_requests_missing_the_cache_together_mint_one_token() {
@@ -545,7 +625,7 @@ mod tests {
 			calls.lock().unwrap().push((host, name.clone()));
 			async move { reply(host, &name) }
 		}));
-		(result.map(|r| r.status().as_u16()), calls.into_inner().unwrap())
+		(result.map(|(r, _)| r.status().as_u16()), calls.into_inner().unwrap())
 	}
 
 	#[test]
