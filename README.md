@@ -155,10 +155,11 @@ systemctl --user status redlib.service  # check on it
 <details>
 <summary><b>Binary</b></summary>
 
-Grab a binary from [the latest release](https://github.com/Project516/redlib/releases/latest). Every release has static Linux builds for `x86_64`, `i686`, `aarch64`, `armv7`, `arm` (v6), `riscv64` and `mips64el`, plus macOS, Windows and Android builds that this fork doesn't test, and `SHA256SUMS`. `redlib-x86_64-unknown-linux-musl-mimalloc` and `redlib-aarch64-unknown-linux-musl-mimalloc` are the mimalloc builds from the `-mimalloc` images.
+This fork publishes no release binaries. [Build one from source](#building-from-source), or copy the static Linux binary out of the image for `amd64`, `386`, `arm64`, `arm/v7`, `arm/v6`, `riscv64` or `mips64le`:
 
 ```bash
-curl -fL -o redlib https://github.com/Project516/redlib/releases/latest/download/redlib-x86_64-unknown-linux-musl  # pick your architecture
+id=$(docker create --platform linux/amd64 ghcr.io/project516/redlib:latest)  # pick your architecture
+docker cp "$id:/usr/local/bin/redlib" redlib && docker rm "$id"
 sudo chmod +x redlib && sudo chown root:root redlib  # make it executable, owned by root
 sudo cp ./redlib /usr/bin/redlib                     # install it
 redlib                                               # listen on 0.0.0.0:8080
