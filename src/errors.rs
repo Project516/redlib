@@ -18,12 +18,15 @@ pub enum Problem {
 	UserNotFound,
 	Refused,
 	RefusedFeed,
+	EmptyFeed,
 	/// A notice on a page that loaded, not an error page.
 	NsfwMissing,
+	/// The same kind of notice.
+	NsfwSessionFailed,
 }
 
 impl Problem {
-	pub const ALL: [Self; 14] = [
+	pub const ALL: [Self; 16] = [
 		Self::Nsfw,
 		Self::AgeRestricted,
 		Self::Gated,
@@ -37,7 +40,9 @@ impl Problem {
 		Self::UserNotFound,
 		Self::Refused,
 		Self::RefusedFeed,
+		Self::EmptyFeed,
 		Self::NsfwMissing,
+		Self::NsfwSessionFailed,
 	];
 
 	/// The code backends report it with, its ERRORS.md anchor and its message.
@@ -56,7 +61,13 @@ impl Problem {
 			Self::UserNotFound => ("user_not_found", "user-not-found", "{user} does not exist"),
 			Self::Refused => ("Reddit refused this request", "request-refused", "Reddit refused this request"),
 			Self::RefusedFeed => ("refused_feed", "combined-feed-refused", "Reddit refused this combined feed"),
+			Self::EmptyFeed => ("empty_feed", "combined-feed-empty", "{sub} has no subreddit that Reddit shows in a combined feed"),
 			Self::NsfwMissing => ("nsfw_missing", "nsfw-posts-missing", "NSFW posts are missing because this instance has no Reddit session"),
+			Self::NsfwSessionFailed => (
+				"nsfw_session_failed",
+				"nsfw-session-failed",
+				"NSFW posts are missing because this instance's Reddit session failed",
+			),
 		}
 	}
 
@@ -131,6 +142,7 @@ mod tests {
 		assert_eq!(message(Problem::Banned), "r/x has been banned from Reddit");
 		assert_eq!(message(Problem::NotFound), "r/x does not exist");
 		assert_eq!(message(Problem::Refused), "Reddit refused this request");
+		assert_eq!(message(Problem::EmptyFeed), "r/x has no subreddit that Reddit shows in a combined feed");
 		assert_eq!(Problem::of("Reddit error 403 \"null\": \"Forbidden\""), Some(Problem::Refused));
 		assert_eq!(Problem::of("Reddit error 403 WIKI_DISABLED: Forbidden"), None);
 		assert_eq!(Problem::Private.message(None), "This subreddit is a private community");
