@@ -317,4 +317,5 @@ For maintainers. Run **Actions → Release → Run workflow** on `master`. It pi
 - [Invidious](https://github.com/iv-org/invidious): YouTube.
 - [Nitter](https://github.com/zedeus/nitter): Twitter. Dead, replaced by Shitter.
 - [Shitter](https://codeberg.org/shitter/shitter): Twitter.
-- [Bibliogram](https://sr.ht/~cadence/bibliogram/): Instagram. Dead.
+- [Bibliogram](https://sr.ht/~cadence/bibliogram/): Instagram. Dead, replaced by Kittygram.
+- [Kittygram](https://codeberg.org/irelephant/kittygram): Instagram.
