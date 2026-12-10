@@ -3,8 +3,9 @@
 use crate::body::Body;
 use crate::errors::Problem;
 use crate::utils::{
-	build_rss_items, catch_random, clean_url, enable_rss, error, filter_posts, format_num, format_url, get_filters, info, nsfw_landing, param, problem_error, redirect,
-	rewrite_urls, rss_page_link, rss_page_path, rss_response, setting, should_be_nsfw_gated, template, val, Link, Post, Preferences, Subreddit, Widget, RSS_LISTING_SORTS,
+	build_rss_items_with_notice, catch_random, clean_url, enable_rss, error, filter_posts, format_num, format_url, get_filters, info, nsfw_landing, param, problem_error,
+	redirect, rewrite_urls, rss_page_link, rss_page_path, rss_response, setting, should_be_nsfw_gated, template, val, Link, Post, Preferences, Subreddit, Widget,
+	RSS_LISTING_SORTS,
 };
 use crate::{backends::json, server::RequestExt, server::ResponseExt};
 use askama::Template;
@@ -32,7 +33,7 @@ struct SubredditTemplate {
 	/// Whether all posts were hidden because they are NSFW (and user has disabled show NSFW)
 	all_posts_hidden_nsfw: bool,
 	no_posts: bool,
-	nsfw_missing: bool,
+	nsfw_missing: Option<Problem>,
 }
 
 #[derive(Template)]
@@ -161,16 +162,28 @@ pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 			all_posts_filtered: false,
 			all_posts_hidden_nsfw: false,
 			no_posts: false,
-			nsfw_missing: false,
+			nsfw_missing: None,
 		}))
 	} else {
 		let asked = format!("/r/{sub_name}/{sort}");
-		match Post::fetch_from(&path, quarantined).await {
+		let mut fetched = Post::fetch_from(&path, quarantined).await;
+		let first_page = param(&path, "after").unwrap_or_default().is_empty();
+		let nothing = fetched.as_ref().map_or(true, |(posts, ..)| posts.is_empty());
+		if nothing && first_page && (2..=MAX_CHECKED_MEMBERS).contains(&sub_name.split('+').count()) {
+			let left_out = left_out(&sub_name).await;
+			if left_out.len() == sub_name.split('+').count() {
+				return problem_error(req, Problem::EmptyFeed, Some(&sub_name), &asked).await;
+			}
+			if let (Err(_), Some(rest)) = (&fetched, feed_without(&path, &sub_name, &left_out)) {
+				fetched = Post::fetch_from(&rest, quarantined).await;
+			}
+		}
+		match fetched {
 			Err(msg) if sub.nsfw && crate::backends::is_blocked_error(&msg) => problem_error(req, Problem::Nsfw, Some(&sub_name), &asked).await,
 			Ok((posts, ..)) if hidden_empty_listing(sub.nsfw, posts.is_empty(), &path, !crate::client::session_cookies().is_empty()) => {
 				problem_error(req, Problem::Nsfw, Some(&sub_name), &asked).await
 			}
-			Ok((mut posts, after, dropped)) => {
+			Ok((mut posts, after, left_out)) => {
 				let clean_urls = setting(&req, "clean_urls");
 				if clean_urls == "on".to_owned() {
 					posts.iter_mut().for_each(|post| post.media.url = clean_url(post.media.url.clone()));
@@ -182,7 +195,7 @@ pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 					posts.sort_by_key(|post| std::cmp::Reverse(post.created_ts));
 					posts.sort_by_key(|post| std::cmp::Reverse(post.flags.stickied));
 				}
-				let nsfw_missing = dropped && crate::utils::nsfw_missing(&req);
+				let nsfw_missing = crate::utils::nsfw_missing(&req, false).filter(|_| left_out.dropped);
 				Ok(template(&SubredditTemplate {
 					sub,
 					posts,
@@ -211,6 +224,36 @@ fn hidden_empty_listing(nsfw: bool, empty: bool, path: &str, has_session: bool) 
 	nsfw && empty && param(path, "after").unwrap_or_default().is_empty() && !has_session
 }
 
+/// The most members a combined feed is checked one by one for.
+const MAX_CHECKED_MEMBERS: usize = 8;
+
+/// The members of the combined feed `subs` that Reddit puts in no combined
+/// feed: quarantined, banned, private, Premium-only and missing ones.
+async fn left_out(subs: &str) -> Vec<&str> {
+	let mut left_out = Vec::new();
+	for sub in subs.split('+') {
+		let reason = crate::backends::gql::unavailable_reason(sub).await;
+		let problem = reason.as_deref().and_then(Problem::of);
+		if matches!(
+			problem,
+			Some(Problem::Quarantined | Problem::Banned | Problem::Private | Problem::PremiumOnly | Problem::NotFound)
+		) {
+			left_out.push(sub);
+		}
+	}
+	left_out
+}
+
+/// The feed `path` of `subs` without its members `left_out`, when that changes it.
+fn feed_without(path: &str, subs: &str, left_out: &[&str]) -> Option<String> {
+	let rest: Vec<&str> = subs.split('+').filter(|sub| !left_out.contains(sub)).collect();
+	if left_out.is_empty() || rest.is_empty() {
+		return None;
+	}
+	let prefix = format!("/r/{}/", subs.replace('+', "%2B"));
+	Some(format!("/r/{}/{}", rest.join("%2B"), path.strip_prefix(&prefix)?))
+}
+
 /// What keeps Redlib out of the single subreddit `sub` as a whole, if anything.
 pub async fn problem_of(sub: &str) -> Option<Problem> {
 	if sub.is_empty() || sub.contains('+') {
@@ -233,14 +276,25 @@ pub async fn problem_of(sub: &str) -> Option<Problem> {
 /// wiki page): the subreddit's own message when Redlib can't open that either.
 pub async fn error_in(req: Request<Body>, msg: &str) -> Result<Response<Body>, String> {
 	let (text, path) = msg.split_once(" | ").unwrap_or((msg, ""));
-	let sub = req.param("sub").unwrap_or_default();
 	let vague = matches!(Problem::of(text), None | Some(Problem::Refused | Problem::SessionRequired));
+	let sub = match (req.param("sub"), req.param("id")) {
+		(Some(sub), _) => sub,
+		(None, Some(id)) if vague && req.uri().path().starts_with("/comments/") => short_link_sub(&id).await.unwrap_or_default(),
+		_ => String::new(),
+	};
 	if vague {
 		if let Some(found) = problem_of(&sub).await {
 			return problem_error(req, found, Some(&sub), path).await;
 		}
 	}
 	error(req, msg).await
+}
+
+/// The subreddit of the post `id`, which a short link (`/comments/<id>`)
+/// doesn't name: Reddit redirects the link to the post's full path.
+async fn short_link_sub(id: &str) -> Option<String> {
+	let path = crate::client::canonical_path(format!("/comments/{id}"), 3).await.ok()??;
+	crate::backends::subreddit_of(&path).map(str::to_string)
 }
 
 // Join items in chunks of 4000 bytes in length for cookies
@@ -772,14 +826,15 @@ pub async fn rss(req: Request<Body>) -> Result<Response<Body>, String> {
 		params.push_str(&format!("&geo_filter={}", Preferences::new(&req).geo_filter));
 	}
 	let path = format!("/r/{}/{sort}.json?{}{params}", sub.replace('+', "%2B"), req.uri().query().unwrap_or_default());
-	let posts = match Post::fetch(&path, false).await {
+	let (posts, left_out) = match Post::fetch_from(&path, false).await {
 		// Reddit answers a logged-out request for an NSFW subreddit with an empty listing
-		Ok((posts, _)) if hidden_empty_listing(subreddit.nsfw, posts.is_empty(), &path, !crate::client::session_cookies().is_empty()) => {
+		Ok((posts, ..)) if hidden_empty_listing(subreddit.nsfw, posts.is_empty(), &path, !crate::client::session_cookies().is_empty()) => {
 			return problem_error(req, Problem::Nsfw, Some(&sub), &format!("/r/{sub}/{sort}")).await
 		}
-		Ok((posts, _)) => posts,
+		Ok((posts, _, left_out)) => (posts, left_out),
 		Err(msg) => return error_in(req, &msg).await,
 	};
+	let missing = crate::utils::nsfw_missing(&req, false).filter(|_| left_out.dropped);
 
 	let title = match sort.as_str() {
 		"comments" => format!("Comments in {}", subreddit.title),
@@ -789,7 +844,7 @@ pub async fn rss(req: Request<Body>) -> Result<Response<Body>, String> {
 		.title(title)
 		.description(&subreddit.description)
 		.link(rss_page_link(&req))
-		.items(build_rss_items(&posts))
+		.items(build_rss_items_with_notice(&posts, missing))
 		.build();
 
 	Ok(rss_response(&channel))
@@ -952,6 +1007,35 @@ mod tests {
 			assert!(quarantined.is_ok());
 			let gated = subreddit("drugs", true).await;
 			assert!(gated.is_ok());
+		});
+	}
+
+	#[test]
+	fn test_feed_without_drops_only_the_members_left_out() {
+		let path = "/r/rust%2Bedgy%2Baaa/new.json?&raw_json=1";
+		assert_eq!(feed_without(path, "rust+edgy+aaa", &["edgy"]).as_deref(), Some("/r/rust%2Baaa/new.json?&raw_json=1"));
+		assert_eq!(feed_without(path, "rust+edgy+aaa", &["edgy", "aaa"]).as_deref(), Some("/r/rust/new.json?&raw_json=1"));
+		assert_eq!(feed_without(path, "rust+edgy+aaa", &[]), None);
+		assert_eq!(feed_without(path, "rust+edgy+aaa", &["rust", "edgy", "aaa"]), None);
+	}
+
+	#[test]
+	fn test_left_out_names_the_members_of_no_combined_feed() {
+		crate::client::block_on_shared(async {
+			assert_eq!(
+				left_out("rust+edgy+aaa+thisdoesnotexist12345xyz+lounge+gonewild+drugs").await,
+				["edgy", "aaa", "thisdoesnotexist12345xyz", "lounge"]
+			);
+		});
+	}
+
+	#[test]
+	fn test_short_link_sub_finds_the_subreddit_of_an_nsfw_post() {
+		crate::client::block_on_shared(async {
+			let (posts, _) = Post::fetch("/r/gonewild/hot.json?&raw_json=1", false).await.expect("r/gonewild");
+			// Logged out, Reddit sends an empty listing on the days it hides NSFW subreddits
+			let Some(post) = posts.first() else { return };
+			assert_eq!(short_link_sub(&post.id).await.map(|sub| sub.to_lowercase()).as_deref(), Some("gonewild"));
 		});
 	}
 }
