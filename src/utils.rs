@@ -378,13 +378,12 @@ pub struct Post {
 impl Post {
 	/// Fetch posts of a user or subreddit and return a vector of posts and the "after" value
 	pub async fn fetch(path: &str, quarantine: bool) -> Result<(Vec<Self>, String), String> {
-		// Send a request to the url
-		let res = match json(path.to_string(), quarantine).await {
-			// If success, receive JSON in response
-			Ok(response) => response,
-			// If the Reddit API returns an error, exit this function
-			Err(msg) => return Err(msg),
-		};
+		Self::fetch_from(path, quarantine).await.map(|(posts, after, _)| (posts, after))
+	}
+
+	/// `fetch`, with whether Reddit listed posts on the page that it then didn't hand out.
+	pub async fn fetch_from(path: &str, quarantine: bool) -> Result<(Vec<Self>, String, bool), String> {
+		let res = json(path.to_string(), quarantine).await?;
 
 		// Fetch the list of posts from the JSON response
 		let Some(post_list) = res["data"]["children"].as_array() else {
@@ -485,7 +484,11 @@ impl Post {
 				out_url: post["data"]["url_overridden_by_dest"].as_str().map(|a| a.to_string()),
 			});
 		}
-		Ok((posts, res["data"]["after"].as_str().unwrap_or_default().to_string()))
+		Ok((
+			posts,
+			res["data"]["after"].as_str().unwrap_or_default().to_string(),
+			res["data"]["dropped"].as_u64().unwrap_or_default() > 0,
+		))
 	}
 }
 
@@ -1804,6 +1807,22 @@ pub async fn info(req: Request<Body>, msg: &str) -> Result<Response<Body>, Strin
 	Ok(Response::builder().status(200).header("content-type", "text/html").body(body.into()).unwrap_or_default())
 }
 
+/// The query part that asks Reddit for NSFW items too, for a visitor who has
+/// "Show NSFW posts" on. Search and user pages leave them out otherwise.
+pub fn nsfw_query(req: &Request<Body>) -> &'static str {
+	if setting(req, "show_nsfw") == "on" && !sfw_only() {
+		"&include_over_18=on"
+	} else {
+		""
+	}
+}
+
+/// Whether Reddit left NSFW items out of a search or user page: the visitor
+/// wants them, but Reddit only gives them to a session and the instance has none.
+pub fn nsfw_missing(req: &Request<Body>) -> bool {
+	!nsfw_query(req).is_empty() && crate::client::session_cookies().is_empty()
+}
+
 /// Returns true if the config/env variable `REDLIB_SFW_ONLY` carries the
 /// value `on`.
 ///
@@ -2273,6 +2292,13 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn test_nsfw_query_follows_the_show_nsfw_setting() {
+		let with = |cookie: &str| hyper::Request::builder().header("Cookie", cookie).body(crate::body::Body::from("")).unwrap();
+		assert_eq!(super::nsfw_query(&with("show_nsfw=on")), "&include_over_18=on");
+		assert_eq!(super::nsfw_query(&with("show_nsfw=off")), "");
+	}
+
 	#[tokio::test]
 	async fn test_redirect_body_escapes_the_path() {
 		let body = super::redirect("/search?q=\"><img src=x>&t=all").into_body().collect_bytes().await.unwrap();
@@ -2512,6 +2538,116 @@ mod tests {
 			let subreddit = Post::fetch("/r/drugs", true).await;
 			assert!(subreddit.is_ok());
 			assert!(!subreddit.unwrap().0.is_empty());
+		});
+	}
+
+	/// A user's NSFW posts load for a visitor who has "Show NSFW posts" on.
+	/// The users are today's posters of an NSFW subreddit.
+	#[test]
+	fn test_fetching_a_users_nsfw_posts() {
+		// Logged out, Reddit leaves a user's NSFW posts out without saying so
+		if crate::client::session_cookies().is_empty() {
+			return;
+		}
+		crate::client::block_on_shared(async {
+			let (posts, _) = Post::fetch("/r/gonewild/hot.json?&raw_json=1", false).await.expect("r/gonewild");
+			let mut authors: Vec<String> = posts.into_iter().map(|post| post.author.name).filter(|name| name != "[deleted]").collect();
+			authors.dedup();
+			authors.truncate(3);
+			assert!(!authors.is_empty(), "r/gonewild has no posts with an author");
+			for author in &authors {
+				let path = format!("/user/{author}/submitted.json?&include_over_18=on&raw_json=1");
+				if let Ok((posts, _)) = Post::fetch(&path, false).await {
+					if posts.iter().any(|post| post.flags.nsfw) {
+						return;
+					}
+				}
+			}
+			panic!("no NSFW post on the user pages of {} r/gonewild posters", authors.len());
+		});
+	}
+
+	/// The posts of a combined feed and the subreddits they come from, lowercase.
+	async fn combined_feed(subs: &str, sort: &str) -> Result<Vec<String>, String> {
+		let path = format!("/r/{}/{sort}.json?&raw_json=1&limit=100", subs.replace('+', "%2B"));
+		let (posts, _) = Post::fetch(&path, false).await?;
+		Ok(posts.into_iter().map(|post| post.community.to_lowercase()).collect())
+	}
+
+	/// Asserts the feed of `subs` has posts of every one of `shown`, and of no other subreddit.
+	async fn assert_combined_feed(subs: &str, sort: &str, shown: &[&str]) {
+		let from = combined_feed(subs, sort).await.unwrap_or_else(|e| panic!("r/{subs}/{sort}: {e}"));
+		for sub in shown {
+			assert!(from.iter().any(|s| s == sub), "r/{subs}/{sort}: no posts of r/{sub}, only of {:?}", unique(&from));
+		}
+		assert!(from.iter().all(|s| shown.contains(&s.as_str())), "r/{subs}/{sort}: posts of {:?}", unique(&from));
+	}
+
+	fn unique(subs: &[String]) -> std::collections::BTreeSet<&String> {
+		subs.iter().collect()
+	}
+
+	/// What a combined feed shows by the kind of its member subreddits: r/rust
+	/// and r/golang are open, r/gonewild and r/GirlsGW NSFW, r/drugs and
+	/// r/cocaine gated, r/edgy and r/FULLCOMMUNISM quarantined, r/aaa banned,
+	/// r/lounge Premium-only.
+	const COMBINED_FEEDS: [(&str, &[&str]); 12] = [
+		("rust+golang", &["rust", "golang"]),
+		("rust+gonewild", &["rust", "gonewild"]),
+		("gonewild+GirlsGW", &["gonewild", "girlsgw"]),
+		("drugs+rust", &["drugs", "rust"]),
+		("drugs+cocaine", &["drugs", "cocaine"]),
+		("drugs+gonewild", &["drugs", "gonewild"]),
+		// A member Reddit doesn't serve is left out; the rest of the feed loads
+		("drugs+aaa", &["drugs"]),
+		("rust+lounge", &["rust"]),
+		("rust+thisdoesnotexist12345xyz", &["rust"]),
+		// Reddit puts quarantined subreddits in no combined feed, opted in or not
+		("rust+edgy", &["rust"]),
+		("drugs+edgy", &["drugs"]),
+		("gonewild+edgy", &["gonewild"]),
+	];
+
+	#[test]
+	fn test_fetching_combined_feeds_hot() {
+		// Logged out, Reddit leaves NSFW and gated members out on some days and not on others
+		if crate::client::session_cookies().is_empty() {
+			return;
+		}
+		crate::client::block_on_shared(async {
+			for (subs, shown) in COMBINED_FEEDS {
+				assert_combined_feed(subs, "hot", shown).await;
+			}
+			assert!(combined_feed("aaa+thisdoesnotexist12345xyz", "hot").await.is_err());
+			let quarantined = combined_feed("edgy+FULLCOMMUNISM", "hot").await;
+			assert!(quarantined.as_ref().map_or(true, Vec::is_empty), "r/edgy+FULLCOMMUNISM/hot: {quarantined:?}");
+		});
+	}
+
+	#[test]
+	#[ignore = "www.reddit.com answers GitHub's runners with 403; run with --include-ignored"]
+	fn test_fetching_combined_feeds_new() {
+		if crate::client::session_cookies().is_empty() {
+			return;
+		}
+		crate::client::block_on_shared(async {
+			// New is by time, so a quiet member may have no post among the newest
+			for (subs, sure) in [
+				("rust+golang", "rust"),
+				("rust+gonewild", "gonewild"),
+				("drugs+rust", "drugs"),
+				("drugs+gonewild", "gonewild"),
+				("drugs+aaa", "drugs"),
+				("rust+edgy", "rust"),
+			] {
+				let from = combined_feed(subs, "new").await.unwrap_or_else(|e| panic!("r/{subs}/new: {e}"));
+				assert!(from.iter().any(|s| s == sure), "r/{subs}/new: no posts of r/{sure}, only of {:?}", unique(&from));
+				assert!(
+					from.iter().all(|s| subs.to_lowercase().split('+').any(|sub| sub == s)),
+					"r/{subs}/new: posts of {:?}",
+					unique(&from)
+				);
+			}
 		});
 	}
 
@@ -2942,5 +3078,12 @@ How`s your monitor by the way? Any IPS bleed whatsoever? I either got lucky or t
 		let source = "https://github.com/redlib-org/redlib";
 		assert_eq!(super::version_url_for(source, "2026.1102.1", "abc"), format!("{source}/releases/tag/2026.1102.1"));
 		assert_eq!(super::version_url_for(source, "dev-0123456", "0123456789"), format!("{source}/commit/0123456789"));
+	}
+
+	#[test]
+	fn test_nsfw_missing_needs_show_nsfw_and_no_session() {
+		let with = |cookie: &str| hyper::Request::builder().header("Cookie", cookie).body(crate::body::Body::from("")).unwrap();
+		assert!(!super::nsfw_missing(&with("show_nsfw=off")));
+		assert_eq!(super::nsfw_missing(&with("show_nsfw=on")), crate::client::session_cookies().is_empty());
 	}
 }
